@@ -140,8 +140,98 @@ create policy "notifications_update_own" on notifications for update using (reci
 create policy "notifications_insert_any" on notifications for insert with check (true);
 
 -- ============================================================
+-- FILE ATTACHMENTS (images / PDF / video submitted as proof of work)
+-- ============================================================
+alter table project_stages
+  add column if not exists attachment_url text,
+  add column if not exists attachment_type text,   -- 'image' | 'pdf' | 'video'
+  add column if not exists attachment_name text;
+
+insert into storage.buckets (id, name, public)
+values ('task-attachments', 'task-attachments', true)
+on conflict (id) do nothing;
+
+create policy "authenticated users can upload attachments"
+on storage.objects for insert
+to authenticated
+with check (bucket_id = 'task-attachments');
+
+create policy "anyone can view attachments"
+on storage.objects for select
+using (bucket_id = 'task-attachments');
+
+create policy "uploader can delete their own attachment"
+on storage.objects for delete
+to authenticated
+using (bucket_id = 'task-attachments' and owner = auth.uid());
+
+-- ============================================================
+-- ADMIN REFERENCE ATTACHMENTS (brief/example file attached when assigning)
+-- ============================================================
+alter table project_stages
+  add column if not exists admin_attachment_url text,
+  add column if not exists admin_attachment_type text,
+  add column if not exists admin_attachment_name text;
+
+-- ============================================================
+-- DIRECT TASKS: work assigned straight to a person, outside any pipeline
+-- ============================================================
+create table direct_tasks (
+  id uuid primary key default gen_random_uuid(),
+  title text not null,
+  description text,
+  assignee uuid references profiles(id),
+  assigned_by uuid references profiles(id),
+  status text not null default 'assigned' check (
+    status in ('assigned', 'pending_review', 'needs_rework', 'approved')
+  ),
+  admin_attachment_url text,
+  admin_attachment_type text,
+  admin_attachment_name text,
+  submission_notes text,
+  submission_attachment_url text,
+  submission_attachment_type text,
+  submission_attachment_name text,
+  submitted_at timestamptz,
+  reviewed_at timestamptz,
+  reviewed_by uuid references profiles(id),
+  review_comment text,
+  created_at timestamptz default now()
+);
+
+alter table direct_tasks enable row level security;
+
+create policy "direct_tasks_select_all" on direct_tasks for select using (true);
+create policy "direct_tasks_insert_admin" on direct_tasks for insert with check (is_global_admin() or exists(
+  select 1 from profiles where id = auth.uid() and role in ('global_admin','pipeline_admin')
+));
+create policy "direct_tasks_update" on direct_tasks for update using (
+  assignee = auth.uid() or is_global_admin() or exists(
+    select 1 from profiles where id = auth.uid() and role = 'pipeline_admin'
+  )
+);
+
+-- ============================================================
+-- PUSH NOTIFICATION SUBSCRIPTIONS (real device notifications, app-closed)
+-- ============================================================
+create table push_subscriptions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references profiles(id) on delete cascade,
+  endpoint text not null unique,
+  p256dh text not null,
+  auth text not null,
+  created_at timestamptz default now()
+);
+
+alter table push_subscriptions enable row level security;
+create policy "push_subscriptions_select_own" on push_subscriptions for select using (user_id = auth.uid());
+create policy "push_subscriptions_insert_own" on push_subscriptions for insert with check (user_id = auth.uid());
+create policy "push_subscriptions_delete_own" on push_subscriptions for delete using (user_id = auth.uid());
+
+-- ============================================================
 -- REALTIME (so notifications & board updates push instantly)
 -- ============================================================
 alter publication supabase_realtime add table notifications;
 alter publication supabase_realtime add table project_stages;
 alter publication supabase_realtime add table projects;
+alter publication supabase_realtime add table direct_tasks;

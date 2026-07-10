@@ -2,6 +2,9 @@
 
 import { createClient, createAdminClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
+import { sendPushToUser } from "@/lib/push/send";
+
+type AttachmentInput = { url: string; type: string | null; name: string } | null | undefined;
 
 async function requireAdmin() {
   const supabase = createClient();
@@ -17,7 +20,9 @@ async function requireAdmin() {
 }
 
 async function notify(supabase: any, recipientId: string, message: string, link: string) {
+  if (!recipientId) return;
   await supabase.from("notifications").insert({ recipient_id: recipientId, message, link });
+  await sendPushToUser(recipientId, "Task Pipeline", message, link);
 }
 
 // ---------- Pipelines & Stages ----------
@@ -50,9 +55,14 @@ export async function assignPipelineAdmin(pipelineId: string, profileId: string)
   revalidatePath("/admin/pipelines");
 }
 
-// ---------- Projects ----------
+// ---------- Projects (pipeline-based work) ----------
 
-export async function startProject(pipelineId: string, title: string) {
+export async function startProject(
+  pipelineId: string,
+  title: string,
+  overrideAssigneeId?: string,
+  attachment?: AttachmentInput
+) {
   const { supabase, user } = await requireAdmin();
 
   const { data: firstStage, error: stageErr } = await supabase
@@ -64,6 +74,8 @@ export async function startProject(pipelineId: string, title: string) {
     .single();
   if (stageErr || !firstStage) throw new Error("This pipeline has no stages yet. Add stages first.");
 
+  const assignee = overrideAssigneeId || firstStage.default_assignee;
+
   const { data: project, error: projErr } = await supabase
     .from("projects")
     .insert({ pipeline_id: pipelineId, title, created_by: user.id, current_stage_id: firstStage.id })
@@ -74,22 +86,25 @@ export async function startProject(pipelineId: string, title: string) {
   const { error: psErr } = await supabase.from("project_stages").insert({
     project_id: project.id,
     stage_id: firstStage.id,
-    assignee: firstStage.default_assignee,
+    assignee,
     status: "in_progress",
+    admin_attachment_url: attachment?.url || null,
+    admin_attachment_type: attachment?.type || null,
+    admin_attachment_name: attachment?.name || null,
   });
   if (psErr) throw new Error(psErr.message);
 
-  if (firstStage.default_assignee) {
-    await notify(supabase, firstStage.default_assignee, `New task assigned: "${title}" — ${firstStage.name}`, "/dashboard");
+  if (assignee) {
+    await notify(supabase, assignee, `New task assigned: "${title}" — ${firstStage.name}`, "/dashboard");
   }
 
   revalidatePath("/admin");
   return project;
 }
 
-// ---------- Review: Approve / Reject ----------
+// ---------- Review: Approve / Reject (pipeline stages) ----------
 
-export async function approveStage(projectStageId: string, overrideAssigneeId?: string) {
+export async function approveStage(projectStageId: string, overrideAssigneeId?: string, attachment?: AttachmentInput) {
   const { supabase, user } = await requireAdmin();
 
   const { data: ps, error } = await supabase
@@ -121,6 +136,9 @@ export async function approveStage(projectStageId: string, overrideAssigneeId?: 
       stage_id: nextStage.id,
       assignee,
       status: "in_progress",
+      admin_attachment_url: attachment?.url || null,
+      admin_attachment_type: attachment?.type || null,
+      admin_attachment_name: attachment?.name || null,
     });
     await supabase.from("projects").update({ current_stage_id: nextStage.id }).eq("id", project.id);
     if (assignee) {
@@ -173,12 +191,93 @@ export async function rejectStage(projectStageId: string, comment: string) {
   revalidatePath("/dashboard");
 }
 
-// ---------- User management (Global Admin only) ----------
+export async function reassignStage(projectStageId: string, newAssigneeId: string) {
+  const { supabase } = await requireAdmin();
+  const { data: ps, error } = await supabase
+    .from("project_stages")
+    .select("id, projects(title), stages(name)")
+    .eq("id", projectStageId)
+    .single();
+  if (error || !ps) throw new Error("Task not found");
+
+  await supabase.from("project_stages").update({ assignee: newAssigneeId }).eq("id", projectStageId);
+
+  const project: any = Array.isArray(ps.projects) ? ps.projects[0] : ps.projects;
+  const stage: any = Array.isArray(ps.stages) ? ps.stages[0] : ps.stages;
+  await notify(supabase, newAssigneeId, `Task reassigned to you: "${project.title}" — ${stage.name}`, "/dashboard");
+
+  revalidatePath("/admin");
+}
+
+// ---------- Direct (ad-hoc) tasks — outside any pipeline ----------
+
+export async function createDirectTask(
+  assigneeId: string,
+  title: string,
+  description: string,
+  attachment?: AttachmentInput
+) {
+  const { supabase, user } = await requireAdmin();
+  const { error } = await supabase.from("direct_tasks").insert({
+    title,
+    description,
+    assignee: assigneeId,
+    assigned_by: user.id,
+    status: "assigned",
+    admin_attachment_url: attachment?.url || null,
+    admin_attachment_type: attachment?.type || null,
+    admin_attachment_name: attachment?.name || null,
+  });
+  if (error) throw new Error(error.message);
+
+  await notify(supabase, assigneeId, `New task assigned: "${title}"`, "/dashboard");
+  revalidatePath("/admin");
+  revalidatePath("/dashboard");
+}
+
+export async function approveDirectTask(taskId: string) {
+  const { supabase, user } = await requireAdmin();
+  const { data: task, error } = await supabase.from("direct_tasks").select("title, assignee").eq("id", taskId).single();
+  if (error || !task) throw new Error("Task not found");
+
+  await supabase
+    .from("direct_tasks")
+    .update({ status: "approved", reviewed_at: new Date().toISOString(), reviewed_by: user.id })
+    .eq("id", taskId);
+
+  await notify(supabase, task.assignee, `Approved: "${task.title}" — nice work!`, "/dashboard");
+
+  revalidatePath("/admin");
+  revalidatePath("/dashboard");
+}
+
+export async function rejectDirectTask(taskId: string, comment: string) {
+  const { supabase, user } = await requireAdmin();
+  const { data: task, error } = await supabase
+    .from("direct_tasks")
+    .select("title, assignee")
+    .eq("id", taskId)
+    .single();
+  if (error || !task) throw new Error("Task not found");
+
+  await supabase
+    .from("direct_tasks")
+    .update({
+      status: "needs_rework",
+      reviewed_at: new Date().toISOString(),
+      reviewed_by: user.id,
+      review_comment: comment,
+    })
+    .eq("id", taskId);
+
+  await notify(supabase, task.assignee, `Rework needed: "${task.title}". Reason: ${comment}`, "/dashboard");
+  revalidatePath("/admin");
+  revalidatePath("/dashboard");
+}
 
 export async function createUserAccount(email: string, password: string, fullName: string, role: string) {
   const { supabase } = await requireAdmin();
   const { data: myProfile } = await supabase.auth.getUser();
-  // Only global admins may create accounts — double-check role via profile
   const { data: profile } = await supabase.from("profiles").select("role").eq("id", myProfile.user!.id).single();
   if (profile?.role !== "global_admin") throw new Error("Only a Global Admin can create accounts.");
 
@@ -190,9 +289,7 @@ export async function createUserAccount(email: string, password: string, fullNam
   });
   if (error) throw new Error(error.message);
 
-  const { error: profErr } = await admin
-    .from("profiles")
-    .insert({ id: created.user.id, full_name: fullName, role });
+  const { error: profErr } = await admin.from("profiles").insert({ id: created.user.id, full_name: fullName, role });
   if (profErr) throw new Error(profErr.message);
 
   revalidatePath("/admin/users");
