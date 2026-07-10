@@ -1,0 +1,38 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  background-color: #f6f8fb;
+  color: #1a1a1a;
+}
+
+.status-pill {
+  @apply inline-block px-2.5 py-1 rounded-full text-xs font-semibold;
+}
+.status-pending { @apply bg-gray-200 text-gray-700; }
+.status-in_progress { @apply bg-blue-100 text-blue-700; }
+.status-pending_review { @apply bg-amber-100 text-amber-800; }
+.status-needs_rework { @apply bg-red-100 text-red-700; }
+.status-approved { @apply bg-green-100 text-green-700; }
+.status-completed { @apply bg-green-100 text-green-700; }
+.status-in_progress_project { @apply bg-blue-100 text-blue-700; }
+
+.card {
+  @apply bg-white rounded-xl border border-gray-200 shadow-sm p-5;
+}
+.btn {
+  @apply px-4 py-2 rounded-lg font-medium text-sm transition;
+}
+.btn-primary {
+  @apply btn bg-brand text-white hover:bg-brand-dark;
+}
+.btn-secondary {
+  @apply btn bg-gray-100 text-gray-700 hover:bg-gray-200;
+}
+.btn-danger {
+  @apply btn bg-red-50 text-red-700 hover:bg-red-100;
+}
+.input {
+  @apply w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-brand;
+}
